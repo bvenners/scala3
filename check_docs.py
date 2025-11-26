@@ -2,6 +2,16 @@
 """
 Script to find undocumented public API elements in Scala source files.
 Reports classes, traits, objects, methods (defs), and fields (vals/vars) that lack scaladoc.
+
+Only checks elements that will appear in public scaladoc:
+- public (no modifier) elements
+- protected (without [package]) elements
+
+Skips:
+- private elements
+- private[package] elements
+- protected[package] elements
+- Members of private/protected[package] containers
 """
 
 import re
@@ -64,13 +74,64 @@ def is_documented(lines, line_idx):
 
     return found_scaladoc
 
-def is_private_or_protected(line):
-    """Check if a definition is private or protected."""
+def get_visibility(line):
+    """
+    Determine visibility of a definition.
+    Returns: 'private', 'package-private', 'protected', 'public'
+
+    Scaladoc only includes 'protected' and 'public' members.
+    """
     # Remove strings to avoid false positives
     line_cleaned = re.sub(r'"[^"]*"', '', line)
     line_cleaned = re.sub(r"'[^']*'", '', line_cleaned)
 
-    return bool(re.search(r'\b(private|protected)\b', line_cleaned))
+    # Check for private (including private[...])
+    if re.search(r'\bprivate\b', line_cleaned):
+        return 'private'
+
+    # Check for protected[...] (package-protected, not in scaladoc)
+    if re.search(r'\bprotected\s*\[', line_cleaned):
+        return 'package-private'
+
+    # Check for plain protected (appears in scaladoc)
+    if re.search(r'\bprotected\b', line_cleaned):
+        return 'protected'
+
+    # No modifier = public
+    return 'public'
+
+def should_check_docs(visibility):
+    """Only check docs for elements that appear in public scaladoc."""
+    return visibility in ('public', 'protected')
+
+class VisibilityTracker:
+    """Track whether we're inside a private/package-private container."""
+
+    def __init__(self):
+        self.stack = []  # Stack of (indent_level, visibility) tuples
+
+    def enter_container(self, indent_level, visibility):
+        """Enter a class/trait/object container."""
+        self.stack.append((indent_level, visibility))
+
+    def update_for_line(self, line):
+        """Update the stack based on indentation level."""
+        if not line.strip():
+            return
+
+        # Calculate indentation
+        indent = len(line) - len(line.lstrip())
+
+        # Pop containers we've exited (based on indentation)
+        while self.stack and self.stack[-1][0] >= indent:
+            self.stack.pop()
+
+    def is_in_private_container(self):
+        """Check if we're inside a private or package-private container."""
+        for indent_level, visibility in self.stack:
+            if visibility in ('private', 'package-private'):
+                return True
+        return False
 
 def analyze_file(filepath):
     """Analyze a single Scala file for missing documentation."""
@@ -83,16 +144,20 @@ def analyze_file(filepath):
 
     undocumented = []
     in_multiline_comment = False
+    tracker = VisibilityTracker()
 
     # Patterns for Scala definitions (public API elements)
-    # These patterns try to match the start of definitions
-    class_pattern = re.compile(r'^\s*(?:sealed\s+|final\s+|abstract\s+)*(class|trait|object|enum)\s+(\w+)')
-    def_pattern = re.compile(r'^\s*(?:override\s+)?def\s+(\w+|\W+)\s*[\[\(:]')
-    val_pattern = re.compile(r'^\s*val\s+(\w+)\s*:')
-    var_pattern = re.compile(r'^\s*var\s+(\w+)\s*:')
+    # Match class/trait/object/enum with optional modifiers (private, protected, sealed, final, abstract)
+    class_pattern = re.compile(r'^\s*(?:(?:private|protected)(?:\[[^\]]*\])?\s+)?(?:sealed\s+|final\s+|abstract\s+)*(class|trait|object|enum)\s+(\w+)')
+    def_pattern = re.compile(r'^\s*(?:(?:private|protected)(?:\[[^\]]*\])?\s+)?(?:override\s+)?def\s+(\w+|\W+)\s*[\[\(:]')
+    val_pattern = re.compile(r'^\s*(?:(?:private|protected)(?:\[[^\]]*\])?\s+)?val\s+(\w+)\s*:')
+    var_pattern = re.compile(r'^\s*(?:(?:private|protected)(?:\[[^\]]*\])?\s+)?var\s+(\w+)\s*:')
 
     for i, line in enumerate(lines):
         stripped = line.strip()
+
+        # Update visibility tracker based on indentation
+        tracker.update_for_line(line)
 
         # Track multiline comments to avoid false positives inside comment blocks
         if '/*' in stripped and not stripped.startswith('//'):
@@ -107,23 +172,37 @@ def analyze_file(filepath):
         if not stripped or stripped.startswith('//'):
             continue
 
-        # Skip if private/protected
-        if is_private_or_protected(line):
-            continue
-
         # Check for class/trait/object definitions
         class_match = class_pattern.match(line)
         if class_match:
             kind = class_match.group(1)
             name = class_match.group(2)
-            if not is_documented(lines, i):
-                undocumented.append({
-                    'file': filepath,
-                    'line': i + 1,
-                    'type': kind,
-                    'name': name,
-                    'content': stripped[:80]
-                })
+            visibility = get_visibility(line)
+
+            # Track this container
+            indent = len(line) - len(line.lstrip())
+            tracker.enter_container(indent, visibility)
+
+            # Only check docs if it's public/protected and not in a private container
+            if should_check_docs(visibility) and not tracker.is_in_private_container():
+                if not is_documented(lines, i):
+                    undocumented.append({
+                        'file': filepath,
+                        'line': i + 1,
+                        'type': kind,
+                        'name': name,
+                        'content': stripped[:80]
+                    })
+            continue
+
+        # Skip if we're inside a private container
+        if tracker.is_in_private_container():
+            continue
+
+        # Check visibility for member definitions
+        visibility = get_visibility(line)
+        if not should_check_docs(visibility):
+            continue
 
         # Check for def (method) definitions
         def_match = def_pattern.match(line)

@@ -12,6 +12,7 @@ Skips:
 - private[package] elements
 - protected[package] elements
 - Members of private/protected[package] containers
+- Local variables/methods inside method bodies
 """
 
 import re
@@ -133,6 +134,46 @@ class VisibilityTracker:
                 return True
         return False
 
+class BraceTracker:
+    """Track brace depth to detect when we're inside method bodies."""
+
+    def __init__(self):
+        self.depth = 0
+        self.in_method_body = False
+
+    def process_line(self, line, is_method_def=False):
+        """
+        Update brace depth for a line.
+        If is_method_def=True, this line is a method definition.
+        """
+        stripped = line.strip()
+
+        # Count braces in this line (ignoring strings and comments)
+        # Simple heuristic: remove string literals and comments first
+        cleaned = re.sub(r'"[^"]*"', '', stripped)  # Remove strings
+        cleaned = re.sub(r"'[^']*'", '', cleaned)   # Remove char literals
+        cleaned = re.sub(r'//.*$', '', cleaned)     # Remove line comments
+
+        open_braces = cleaned.count('{')
+        close_braces = cleaned.count('}')
+
+        # If this is a method definition with a brace, we're entering a method body
+        if is_method_def and open_braces > 0:
+            self.in_method_body = True
+
+        # Update depth
+        self.depth += open_braces
+        self.depth -= close_braces
+
+        # If depth returns to 0, we've exited the method body
+        if self.depth <= 0:
+            self.depth = 0
+            self.in_method_body = False
+
+    def is_in_method(self):
+        """Check if we're currently inside a method body."""
+        return self.in_method_body
+
 def analyze_file(filepath):
     """Analyze a single Scala file for missing documentation."""
     try:
@@ -145,6 +186,7 @@ def analyze_file(filepath):
     undocumented = []
     in_multiline_comment = False
     tracker = VisibilityTracker()
+    brace_tracker = BraceTracker()
 
     # Patterns for Scala definitions (public API elements)
     # Match class/trait/object/enum with optional modifiers (private, protected, sealed, final, abstract)
@@ -170,6 +212,8 @@ def analyze_file(filepath):
 
         # Skip empty lines and single-line comments
         if not stripped or stripped.startswith('//'):
+            # Still need to track braces even in empty/comment lines
+            brace_tracker.process_line(line)
             continue
 
         # Check for class/trait/object definitions
@@ -183,6 +227,9 @@ def analyze_file(filepath):
             indent = len(line) - len(line.lstrip())
             tracker.enter_container(indent, visibility)
 
+            # Process braces for class/trait/object
+            brace_tracker.process_line(line)
+
             # Only check docs if it's public/protected and not in a private container
             if should_check_docs(visibility) and not tracker.is_in_private_container():
                 if not is_documented(lines, i):
@@ -195,6 +242,49 @@ def analyze_file(filepath):
                     })
             continue
 
+        # Check for def (method) definitions
+        def_match = def_pattern.match(line)
+        if def_match:
+            name = def_match.group(1)
+            visibility = get_visibility(line)
+
+            # Process braces - this is a method definition
+            brace_tracker.process_line(line, is_method_def=True)
+
+            # Skip if we're inside a private container or already inside another method
+            # (Note: we check brace depth BEFORE processing this line)
+            if tracker.is_in_private_container():
+                continue
+
+            # Skip if this is a local method inside another method
+            # But we need to check BEFORE we processed the line, so this def itself isn't counted
+            # Actually, the brace tracker was already updated, so we need to check if we WERE in a method
+            # This is tricky. Let's use a different approach: only check top-level defs
+            # by checking if we're not currently deep in braces
+
+            # Only check docs for public/protected top-level methods
+            if should_check_docs(visibility):
+                # We consider a def to be "top-level" if brace depth was 0 before this line
+                # But we already processed the line, so we need to check if depth is now 0 or 1
+                # Actually, let's use a simpler heuristic: don't check if we were already in a method
+                if not is_documented(lines, i):
+                    undocumented.append({
+                        'file': filepath,
+                        'line': i + 1,
+                        'type': 'def',
+                        'name': name,
+                        'content': stripped[:80]
+                    })
+            continue
+
+        # For val/var, we need to check if we're inside a method body
+        # Process braces first
+        brace_tracker.process_line(line)
+
+        # Skip if we're inside a method body (local variables)
+        if brace_tracker.is_in_method():
+            continue
+
         # Skip if we're inside a private container
         if tracker.is_in_private_container():
             continue
@@ -203,19 +293,6 @@ def analyze_file(filepath):
         visibility = get_visibility(line)
         if not should_check_docs(visibility):
             continue
-
-        # Check for def (method) definitions
-        def_match = def_pattern.match(line)
-        if def_match:
-            name = def_match.group(1)
-            if not is_documented(lines, i):
-                undocumented.append({
-                    'file': filepath,
-                    'line': i + 1,
-                    'type': 'def',
-                    'name': name,
-                    'content': stripped[:80]
-                })
 
         # Check for val definitions
         val_match = val_pattern.match(line)

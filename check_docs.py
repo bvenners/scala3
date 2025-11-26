@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""
+Script to find undocumented public API elements in Scala source files.
+Reports classes, traits, objects, methods (defs), and fields (vals/vars) that lack scaladoc.
+"""
+
+import re
+import os
+import sys
+from pathlib import Path
+from collections import defaultdict
+
+def is_documented(lines, line_idx):
+    """Check if there's a scaladoc comment (/** ... */) before this line."""
+    # Look backwards for documentation, skipping over regular comments and annotations
+    i = line_idx - 1
+    found_scaladoc = False
+
+    while i >= 0:
+        line = lines[i].strip()
+
+        # Empty line - keep looking
+        if not line:
+            i -= 1
+            continue
+
+        # Regular single-line comment - skip it and keep looking
+        if line.startswith('//'):
+            i -= 1
+            continue
+
+        # Annotation - skip it and keep looking
+        if line.startswith('@'):
+            i -= 1
+            continue
+
+        # End of a multi-line comment
+        if line.endswith('*/'):
+            # Find the start of this comment block
+            j = i
+            comment_lines = []
+            while j >= 0:
+                comment_lines.append(lines[j])
+                if '/**' in lines[j]:
+                    # Found a scaladoc comment
+                    found_scaladoc = True
+                    break
+                elif '/*' in lines[j] and '/**' not in lines[j]:
+                    # Found a regular multi-line comment, not scaladoc
+                    break
+                j -= 1
+
+            # If we found scaladoc, we're done - return True
+            if found_scaladoc:
+                return True
+
+            # Otherwise, continue looking backwards from before this comment
+            i = j - 1
+            continue
+
+        # Hit some other non-comment content
+        # At this point, we've checked all comments/annotations before the definition
+        return found_scaladoc
+
+    return found_scaladoc
+
+def is_private_or_protected(line):
+    """Check if a definition is private or protected."""
+    # Remove strings to avoid false positives
+    line_cleaned = re.sub(r'"[^"]*"', '', line)
+    line_cleaned = re.sub(r"'[^']*'", '', line_cleaned)
+
+    return bool(re.search(r'\b(private|protected)\b', line_cleaned))
+
+def analyze_file(filepath):
+    """Analyze a single Scala file for missing documentation."""
+    try:
+        with open(filepath, 'r', encoding='utf-8') as f:
+            lines = f.readlines()
+    except Exception as e:
+        print(f"Error reading {filepath}: {e}", file=sys.stderr)
+        return []
+
+    undocumented = []
+    in_multiline_comment = False
+
+    # Patterns for Scala definitions (public API elements)
+    # These patterns try to match the start of definitions
+    class_pattern = re.compile(r'^\s*(?:sealed\s+|final\s+|abstract\s+)*(class|trait|object|enum)\s+(\w+)')
+    def_pattern = re.compile(r'^\s*(?:override\s+)?def\s+(\w+|\W+)\s*[\[\(:]')
+    val_pattern = re.compile(r'^\s*val\s+(\w+)\s*:')
+    var_pattern = re.compile(r'^\s*var\s+(\w+)\s*:')
+
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+
+        # Track multiline comments to avoid false positives inside comment blocks
+        if '/*' in stripped and not stripped.startswith('//'):
+            in_multiline_comment = True
+        if '*/' in stripped:
+            in_multiline_comment = False
+            continue
+        if in_multiline_comment:
+            continue
+
+        # Skip empty lines and single-line comments
+        if not stripped or stripped.startswith('//'):
+            continue
+
+        # Skip if private/protected
+        if is_private_or_protected(line):
+            continue
+
+        # Check for class/trait/object definitions
+        class_match = class_pattern.match(line)
+        if class_match:
+            kind = class_match.group(1)
+            name = class_match.group(2)
+            if not is_documented(lines, i):
+                undocumented.append({
+                    'file': filepath,
+                    'line': i + 1,
+                    'type': kind,
+                    'name': name,
+                    'content': stripped[:80]
+                })
+
+        # Check for def (method) definitions
+        def_match = def_pattern.match(line)
+        if def_match:
+            name = def_match.group(1)
+            if not is_documented(lines, i):
+                undocumented.append({
+                    'file': filepath,
+                    'line': i + 1,
+                    'type': 'def',
+                    'name': name,
+                    'content': stripped[:80]
+                })
+
+        # Check for val definitions
+        val_match = val_pattern.match(line)
+        if val_match:
+            name = val_match.group(1)
+            if not is_documented(lines, i):
+                undocumented.append({
+                    'file': filepath,
+                    'line': i + 1,
+                    'type': 'val',
+                    'name': name,
+                    'content': stripped[:80]
+                })
+
+        # Check for var definitions
+        var_match = var_pattern.match(line)
+        if var_match:
+            name = var_match.group(1)
+            if not is_documented(lines, i):
+                undocumented.append({
+                    'file': filepath,
+                    'line': i + 1,
+                    'type': 'var',
+                    'name': name,
+                    'content': stripped[:80]
+                })
+
+    return undocumented
+
+def main():
+    library_path = Path('library/src/scala')
+
+    if not library_path.exists():
+        print(f"Error: {library_path} does not exist", file=sys.stderr)
+        sys.exit(1)
+
+    # Find all Scala files
+    scala_files = list(library_path.rglob('*.scala'))
+    print(f"Analyzing {len(scala_files)} Scala files...\n", file=sys.stderr)
+
+    all_undocumented = []
+
+    for filepath in sorted(scala_files):
+        undoc = analyze_file(filepath)
+        all_undocumented.extend(undoc)
+
+    # Group by file for better reporting
+    by_file = defaultdict(list)
+    for item in all_undocumented:
+        by_file[item['file']].append(item)
+
+    # Print summary
+    print(f"=== Documentation Survey Results ===")
+    print(f"Total files analyzed: {len(scala_files)}")
+    print(f"Files with undocumented elements: {len(by_file)}")
+    print(f"Total undocumented elements: {len(all_undocumented)}\n")
+
+    # Print detailed results
+    for filepath in sorted(by_file.keys()):
+        items = by_file[filepath]
+        rel_path = filepath.relative_to('library/src') if 'library/src' in str(filepath) else filepath
+        print(f"\n{rel_path} ({len(items)} undocumented):")
+
+        for item in items:
+            print(f"  Line {item['line']:4d}: {item['type']:6s} {item['name']}")
+
+if __name__ == '__main__':
+    main()
